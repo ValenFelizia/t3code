@@ -6543,6 +6543,42 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
       }),
     );
 
+    it.effect("releases the index lock when another program blocks the first delete", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        yield* initRepoWithCommit(cwd);
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        yield* fileSystem.utimes(path.join(cwd, "README.md"), 1_000_000_000, 1_000_000_000);
+        const lockPath = path.join(cwd, ".git", "index.lock");
+        const nodeFs: typeof NodeFS = NodeModule.createRequire(import.meta.url)("node:fs");
+        const blockedDeletes = yield* Effect.acquireUseRelease(
+          Effect.sync(() => {
+            const rmSync = nodeFs.rmSync;
+            const spy = vi.spyOn(nodeFs, "rmSync").mockImplementation((file, options) => {
+              if (file !== lockPath) return rmSync(file, options);
+              throw Object.assign(new Error("EPERM: operation not permitted"), { code: "EPERM" });
+            });
+            NodeModule.syncBuiltinESMExports();
+            return spy;
+          }),
+          (spy) =>
+            driver
+              .statusDetailsLocal(cwd)
+              .pipe(Effect.map(() => spy.mock.calls.filter(([file]) => file === lockPath).length)),
+          (spy) =>
+            Effect.sync(() => {
+              spy.mockRestore();
+              NodeModule.syncBuiltinESMExports();
+            }),
+        );
+
+        assert.strictEqual(blockedDeletes, 1);
+        assert.isFalse(yield* fileSystem.exists(lockPath));
+      }),
+    );
+
     it.effect("reads status and the numstat from the refreshed index", () =>
       Effect.gen(function* () {
         const cwd = yield* makeTmpDir();
